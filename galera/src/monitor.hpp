@@ -8,8 +8,11 @@
 #include "trx_handle.hpp"
 #include <gu_lock.hpp> // for gu::Mutex and gu::Cond
 #include <gu_limits.h>
+#include <gu_throw.hpp>
 
 #include <vector>
+#include <map>
+#include <set>
 
 namespace galera
 {
@@ -48,6 +51,28 @@ namespace galera
             void operator=(const Process&);
         };
 
+        // MGL-301: an entry that cannot yet claim a slot in the
+        // fixed-size process_ window (obj.seqno() - last_left_ >=
+        // process_size_). It is registered in overflow_ map so that it
+        // remains addressable: either for the duration of its wait in
+        // pre_enter() (so that interrupt() can find and cancel it), or,
+        // if it was self-canceled, until the window reaches it and it can
+        // be moved to its process_ slot (see admit_overflow()).
+        struct Overflow
+        {
+            enum State
+            {
+                O_WAITING,  // thread is waiting in pre_enter()
+                O_CANCELED, // waiter was interrupted
+                O_FINISHED  // self-canceled, no thread is waiting
+            };
+
+            Overflow(State state) : state_(state) { }
+            State state_;
+        };
+
+        typedef std::map<wsrep_seqno_t, Overflow> OverflowMap;
+
         static const ssize_t process_size_ = (1ULL << 16);
         static const size_t  process_mask_ = process_size_ - 1;
     public:
@@ -65,7 +90,9 @@ namespace galera
             oooe_(0),
             oool_(0),
             win_size_(0),
-            waits_(0)
+            waits_(0),
+            overflow_(),
+            precancel_()
         { }
 
         ~Monitor()
@@ -114,6 +141,8 @@ namespace galera
                 if (last_left_    < seqno)      last_left_    = seqno;
                 if (last_entered_ < last_left_) last_entered_ = last_left_;
             }
+
+            drop_covered_overflow(seqno == -1);
 
             // some drainers may wait for us here
             cond_.broadcast();
@@ -225,17 +254,22 @@ namespace galera
 
             assert(obj_seqno > last_left_);
 
-            while (obj_seqno - last_left_ >= process_size_)
-                // TODO: exit on error
+            if (obj_seqno - last_left_ >= process_size_)
             {
-                log_warn << "Trying to self-cancel seqno out of process "
-                         << "space: obj_seqno - last_left_ = " << obj_seqno
-                         << " - " << last_left_ << " = "
-                         << (obj_seqno - last_left_)
-                         << ", process_size_: "  << process_size_
-                         << ". Deadlock is very likely.";
-
-                lock.wait(cond_);
+                /* MGL-301: the seqno is out of process_ space and waiting
+                 * for the window to reach it may deadlock the caller (it
+                 * may be holding locks the threads ahead of it need).
+                 * Record it as finished in the overflow registry instead;
+                 * admit_overflow() moves it to its slot when the window
+                 * gets there. */
+                precancel_.erase(obj_seqno); // interrupt() may have been
+                                             // here first
+                std::pair<typename OverflowMap::iterator, bool> const ins
+                    (overflow_.insert(std::make_pair(
+                        obj_seqno, Overflow(Overflow::O_FINISHED))));
+                assert(ins.second);
+                (void)ins;
+                return;
             }
 
             assert(process_[idx].state_ == Process::S_IDLE ||
@@ -258,16 +292,53 @@ namespace galera
             }
         }
 
-        bool interrupt(const C& obj)
+        enum interrupt_result
         {
-            size_t   idx (indexof(obj.seqno()));
+            I_CANCELED,      /* the object's wait was canceled           */
+            I_NOT_WAITING    /* the object was not in a cancelable state */
+        };
+
+        interrupt_result interrupt(const C& obj)
+        {
             gu::Lock lock(mutex_);
 
-            while (obj.seqno() - last_left_ >= process_size_)
-                // TODO: exit on error
+            if (obj.seqno() - last_left_ >= process_size_)
             {
-                lock.wait(cond_);
+                /* The target has not been admitted into this monitor's
+                 * fixed-size window yet. Consult the dynamic overflow
+                 * registry: either the target is already waiting
+                 * in pre_enter() and registered in overflow_, or it hasn't
+                 * reached pre_enter() yet, in which case we leave a
+                 * precancel marker for it to pick up as soon as it does.
+                 * Either way the handle remains addressable. */
+                typename OverflowMap::iterator i
+                    (overflow_.find(obj.seqno()));
+
+                if (i != overflow_.end())
+                {
+                    Overflow& ovf(i->second);
+
+                    if (ovf.state_ == Overflow::O_WAITING)
+                    {
+                        ovf.state_ = Overflow::O_CANCELED;
+                        // wakes every pre_enter() waiter; only the one
+                        // whose ovf.state_ we just set will act on it
+                        cond_.broadcast();
+                        return I_CANCELED;
+                    }
+
+                    return I_NOT_WAITING;
+                }
+
+                if (precancel_.insert(obj.seqno()).second == false)
+                {
+                    return I_NOT_WAITING; // already precanceled earlier
+                }
+
+                return I_CANCELED;
             }
+
+            size_t idx(indexof(obj.seqno()));
 
             state_debug_print("interrupt", obj);
 
@@ -279,7 +350,7 @@ namespace galera
                 process_[idx].cond_.signal();
                 // since last_left + 1 cannot be <= S_WAITING we're not
                 // modifying a window here. No broadcasting.
-                return true;
+                return I_CANCELED;
             }
             else
             {
@@ -289,7 +360,7 @@ namespace galera
                           << " ll " << last_left_;
             }
 
-            return false;
+            return I_NOT_WAITING;
         }
 
         wsrep_seqno_t last_left() const
@@ -387,6 +458,51 @@ namespace galera
             oooe_ = 0; oool_ = 0; win_size_ = 0; entered_ = 0; waits_ = 0;
         }
 
+        /* MGL-301: diagnostic safety net for overflow_/precancel_. Both
+         * are supposed to always self-erase via pre_enter() and
+         * interrupt(); an entry at or below the drain point is provably
+         * stale, because an entry is only ever created for a seqno that
+         * would_block(), which puts it strictly above last_left_.
+         *
+         * Intended to be called at a low, periodic cadence -- not on every
+         * leave()/update_last_left(). */
+        void purge_stale()
+        {
+            gu::Lock lock(mutex_);
+
+            for (typename OverflowMap::iterator i(overflow_.begin());
+                 i != overflow_.end();)
+            {
+                if (i->first <= last_left_)
+                {
+                    log_warn << "purging stale monitor overflow entry "
+                             << "at seqno " << i->first;
+                    assert(0);
+                    overflow_.erase(i++);
+                }
+                else
+                {
+                    ++i;
+                }
+            }
+
+            for (std::set<wsrep_seqno_t>::iterator i(precancel_.begin());
+                 i != precancel_.end();)
+            {
+                if (*i <= last_left_)
+                {
+                    log_warn << "purging stale monitor precancel entry "
+                             << "at seqno " << *i;
+                    assert(0);
+                    precancel_.erase(i++);
+                }
+                else
+                {
+                    ++i;
+                }
+            }
+        }
+
     private:
 
         template <typename T>
@@ -417,31 +533,144 @@ namespace galera
 
             const wsrep_seqno_t obj_seqno(obj.seqno());
 
-            while (would_block (obj_seqno)) // TODO: exit on error
+            if (precancel_.erase(obj_seqno))
             {
-                lock.wait(cond_);
+                /* interrupt() already decided to cancel us before we
+                 * got a chance to register in overflow_ below. Treat
+                 * it exactly like being canceled while waiting. */
+                gu_throw_error(EINTR);
+            }
+
+            if (would_block(obj_seqno))
+            {
+                /* obj_seqno is further ahead of last_left_ than
+                 * process_ can represent. Register in the dynamic
+                 * overflow map so interrupt() can still find and
+                 * cancel us (MGL-301) */
+                std::pair<typename OverflowMap::iterator, bool> const ins
+                    (overflow_.insert(std::make_pair(
+                        obj_seqno, Overflow(Overflow::O_WAITING))));
+                assert(ins.second);
+                Overflow& ovf(ins.first->second);
+
+                while (would_block(obj_seqno) &&
+                       ovf.state_ == Overflow::O_WAITING)
+                {
+                    lock.wait(cond_);
+                }
+
+                bool const canceled(ovf.state_ == Overflow::O_CANCELED);
+                overflow_.erase(ins.first);
+
+                if (canceled)
+                {
+                    gu_throw_error(EINTR);
+                }
             }
 
             if (last_entered_ < obj_seqno) last_entered_ = obj_seqno;
         }
 
-        void update_last_left()
+        /* MGL-301: the position has been set by other means than the
+         * monitor's own progress (SST, IST, CC), so overflow entries it
+         * covers are redundant. Drop them: leaving them behind would let
+         * admit_overflow() write to a slot behind the window.
+         *
+         * Only entries nobody waits on are dropped. A thread parked in
+         * pre_enter() erases its entry itself. It must not be at or below
+         * the new position: all waiters are expected to have been drained
+         * before the reset - asserted in debug builds, in release builds
+         * it is canceled so that it fails with EINTR rather than entering
+         * a slot behind the window. The caller's cond_ broadcast wakes it up.
+         *
+         * If 'reset' is true, the seqno numbering is restarted, so no
+         * pending entry is meaningful anymore. */
+        void drop_covered_overflow(bool const reset)
         {
-            for (wsrep_seqno_t i = last_left_ + 1; i <= last_entered_; ++i)
+            for (typename OverflowMap::iterator i(overflow_.begin());
+                 i != overflow_.end();)
             {
-                Process& a(process_[indexof(i)]);
+                bool const covered(reset || i->first <= last_left_);
 
-                if (Process::S_FINISHED == a.state_)
+                if (covered && i->second.state_ == Overflow::O_FINISHED)
                 {
-                    a.state_   = Process::S_IDLE;
-                    last_left_ = i;
-                    a.wait_cond_.broadcast();
+                    overflow_.erase(i++);
                 }
                 else
                 {
-                    break;
+                    if (i->first <= last_left_)
+                    {
+                        log_warn << "monitor position set to " << last_left_
+                                 << " under a waiter at seqno " << i->first;
+                        assert(0);
+                        i->second.state_ = Overflow::O_CANCELED;
+                        // the caller must call cond_.broadcast() for this,
+                        // set_initial_position() does that
+                    }
+                    ++i;
                 }
             }
+
+            for (std::set<wsrep_seqno_t>::iterator i(precancel_.begin());
+                 i != precancel_.end();)
+            {
+                if (reset || *i <= last_left_) precancel_.erase(i++);
+                else ++i;
+            }
+        }
+
+        /* Move self-canceled overflow entries which the window has
+         * reached to their process_ slots. */
+        void admit_overflow()
+        {
+            for (typename OverflowMap::iterator i(overflow_.begin());
+                 i != overflow_.end() &&
+                     i->first - last_left_ < process_size_;)
+            {
+                if (i->second.state_ == Overflow::O_FINISHED &&
+                    i->first > last_left_)
+                {
+                    Process& a(process_[indexof(i->first)]);
+                    assert(a.state_ == Process::S_IDLE);
+                    a.state_ = Process::S_FINISHED;
+                    if (last_entered_ < i->first) last_entered_ = i->first;
+                    overflow_.erase(i++);
+                }
+                else
+                {
+                    ++i;
+                }
+            }
+        }
+
+        void update_last_left()
+        {
+            bool moved;
+            do
+            {
+                admit_overflow();
+                moved = false;
+
+                for (wsrep_seqno_t i = last_left_ + 1; i <= last_entered_;
+                     ++i)
+                {
+                    Process& a(process_[indexof(i)]);
+
+                    if (Process::S_FINISHED == a.state_)
+                    {
+                        a.state_   = Process::S_IDLE;
+                        last_left_ = i;
+                        moved      = true;
+                        a.wait_cond_.broadcast();
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+            }
+            while (moved && !overflow_.empty());
+
             assert(last_left_ <= last_entered_);
         }
 
@@ -554,6 +783,12 @@ namespace galera
         // Total number of waits in the monitor. Incremented before
         // entering into waiting state.
         long long waits_;
+        // MGL-301 dynamic overflow registry, guarded by mutex_ like
+        // process_. See Overflow above and pre_enter()/interrupt().
+        OverflowMap overflow_;
+        // Seqnos BF-interrupted before pre_enter() had a chance to
+        // register them in overflow_ (interrupt() raced ahead).
+        std::set<wsrep_seqno_t> precancel_;
     };
 }
 

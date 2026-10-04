@@ -56,6 +56,7 @@ namespace galera
         virtual ssize_t desync(gcs_seqno_t& seqno_l) = 0;
         virtual void    join(const gu::GTID&, int code) = 0;
         virtual gcs_seqno_t local_sequence() = 0;
+        virtual gcs_seqno_t next_local_sequence() = 0;
         virtual ssize_t set_last_applied(const gu::GTID&) = 0;
         virtual int     vote(const gu::GTID& gtid,
                              uint64_t        code,
@@ -225,6 +226,11 @@ namespace galera
         gcs_seqno_t local_sequence()
         {
             return gcs_local_sequence(conn_);
+        }
+
+        gcs_seqno_t next_local_sequence()
+        {
+            return gcs_next_local_sequence(conn_);
         }
 
         void get_stats(gcs_stats* stats) const
@@ -402,6 +408,12 @@ namespace galera
         {
             gu::Lock lock(mtx_);
             return ++local_seqno_;
+        }
+
+        gcs_seqno_t next_local_sequence()
+        {
+            gu::Lock lock(mtx_);
+            return local_seqno_ + 1;
         }
 
         void get_stats(gcs_stats* stats) const

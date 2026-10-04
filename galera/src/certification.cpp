@@ -1282,6 +1282,10 @@ wsrep_seqno_t galera::Certification::set_trx_committed(TrxHandleSlave& trx)
         // certified trx with local seqno WSREP_SEQNO_UNDEFINED originates from
         // IST so deps set tracking should not be done
         // Local explicit rollback events bypassed certificaiton
+        //
+        // Mirrors the insertion guard in append_trx(): a trx that failed
+        // certification has no deps_set_ entry to erase, unless it is a
+        // TOI write set (see the comment there).
         if (trx.certified()   == true &&
             trx.local_seqno() != WSREP_SEQNO_UNDEFINED &&
             !trx.cert_bypass() &&

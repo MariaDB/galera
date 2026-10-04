@@ -7,10 +7,13 @@
 
 #include "galera_service_thd.hpp"
 
+#include <gu_abort.h>
+
 const uint32_t galera::ServiceThd::A_NONE = 0;
 
 static const uint32_t A_LAST_COMMITTED = 1U <<  0;
 static const uint32_t A_RELEASE_SEQNO  = 1U <<  1;
+static const uint32_t A_ABORT          = 1U << 29;
 static const uint32_t A_FLUSH          = 1U << 30;
 static const uint32_t A_EXIT           = 1U << 31;
 
@@ -44,6 +47,17 @@ galera::ServiceThd::thd_func (void* arg)
                     st->data_.act_ |= A_FLUSH;
                 }
             }
+        }
+
+        if (data.act_ & A_ABORT)
+        {
+            /* This thread holds no application level locks and is not
+             * inside any monitor, so it is a safe context to leave the
+             * group from. Does not return. */
+            log_info << "Service thread leaving the group and aborting "
+                        "the node.";
+            st->gcs_.close();
+            gu_abort();
         }
 
         exit = ((data.act_ & A_EXIT));
@@ -128,6 +142,14 @@ galera::ServiceThd::reset()
     gu::Lock lock(mtx_);
     data_.act_ = A_NONE;
     data_.last_committed_ = gu::GTID();
+}
+
+void
+galera::ServiceThd::abort_node()
+{
+    gu::Lock lock(mtx_);
+    data_.act_ |= A_ABORT;
+    cond_.signal();
 }
 
 void
