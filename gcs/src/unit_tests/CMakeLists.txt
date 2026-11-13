@@ -34,6 +34,7 @@ add_executable(gcs_tests
   ../gcs.cpp
   ../gcs_params.cpp
   gcs_fc_test.cpp
+  gcs_vote_test.cpp
   ../gcs_fc.cpp
   ../gcs_error.cpp
   )

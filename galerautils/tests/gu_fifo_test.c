@@ -35,7 +35,7 @@ START_TEST (gu_fifo_test)
                   gu_fifo_length(fifo));
 
     mark_point();
-    gu_fifo_clear(fifo); // clear empty fifo
+    gu_fifo_clear(fifo, NULL, NULL); // clear empty fifo
     ck_assert_msg(gu_fifo_length(fifo) == 0,
                   "fifo->used is %ld for a cleared FIFO",
                   gu_fifo_length(fifo));
@@ -53,7 +53,7 @@ START_TEST (gu_fifo_test)
                   used, gu_fifo_length(fifo));
 
     mark_point();
-    gu_fifo_clear(fifo); // clear filled fifo
+    gu_fifo_clear(fifo, NULL, NULL); // clear filled fifo
     ck_assert_msg(gu_fifo_length(fifo) == 0,
                   "fifo->used is %ld for a cleared FIFO",
                   gu_fifo_length(fifo));

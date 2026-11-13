@@ -10,6 +10,7 @@
 
 #include "galera_info.hpp"
 
+#include <gu_dbug.h>
 #include <gu_debug_sync.hpp>
 #include <gu_abort.h>
 
@@ -409,6 +410,9 @@ wsrep_status_t galera::ReplicatorSMM::async_recv(void* recv_ctx)
             usleep(10000);
         }
 
+        GU_DBUG_EXECUTE("async_recv_force_inconsistency",
+                        rc = GcsActionSource::INCONSISTENCY_CODE;);
+
         if (gu_unlikely(rc <= 0))
         {
             if (GcsActionSource::INCONSISTENCY_CODE == rc)
@@ -439,10 +443,11 @@ wsrep_status_t galera::ReplicatorSMM::async_recv(void* recv_ctx)
     /* exiting loop already did proper checks */
     if (!exit_loop && receivers_.sub_and_fetch(1) == 0)
     {
+        GU_DBUG_SYNC_WAIT("async_recv_exit_before_closing_check");
         gu::Lock lock(closing_mutex_);
-        if (state_() > S_CLOSED && !closing_)
+        if (state_() > S_CLOSED)
         {
-            assert(WSREP_CONN_FAIL == retval);
+            assert(WSREP_CONN_FAIL == retval || WSREP_FATAL == retval);
             /* Last recv thread exiting due to error but replicator is not
              * closed. We need to at least gracefully leave the cluster.*/
 
@@ -453,9 +458,12 @@ wsrep_status_t galera::ReplicatorSMM::async_recv(void* recv_ctx)
                 assert (0);
             }
 
+            // Idempotent: close() may have called it already.
             start_closing();
 
-            // Generate zero view before exit to notify application
+            // Generate zero view before exit to notify application. It is
+            // sent also if close() called start_closing() first, because no
+            // receiver is left to deliver the view on self-leave.
             gcs_act_cchange const cc;
             wsrep_uuid_t tmp(uuid_);
             wsrep_view_info_t* const err_view
@@ -464,6 +472,10 @@ wsrep_status_t galera::ReplicatorSMM::async_recv(void* recv_ctx)
             view_cb_(app_ctx_, recv_ctx, err_view, 0, 0);
             free(err_view);
 
+            // No receiver is left to process the GCS self-leave, which
+            // normally drives shift_to_CLOSED() via process_conf_change().
+            // Without this call a concurrent close() blocks in
+            // wait_for_CLOSED().
             shift_to_CLOSED();
         }
     }

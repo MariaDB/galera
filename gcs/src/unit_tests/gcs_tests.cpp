@@ -23,6 +23,7 @@
 #include "gcs_backend_test.hpp"
 #include "gcs_core_test.hpp"
 #include "gcs_fc_test.hpp"
+#include "gcs_vote_test.hpp"
 
 typedef Suite *(*suite_creator_t)(void);
 
@@ -41,6 +42,7 @@ static suite_creator_t suites[] =
 	gcs_backend_suite,
 	gcs_core_suite,
 	gcs_fc_suite,
+	gcs_vote_suite,
 	NULL
     };
 
