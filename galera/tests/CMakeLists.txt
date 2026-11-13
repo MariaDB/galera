@@ -9,6 +9,7 @@ add_executable(galera_check
   key_set_check.cpp
   write_set_ng_check.cpp
   trx_handle_check.cpp
+  monitor_check.cpp
   service_thd_check.cpp
   ist_check.cpp
   saved_state_check.cpp

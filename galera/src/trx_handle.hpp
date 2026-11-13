@@ -666,6 +666,15 @@ namespace galera
         }
         bool skip_event() const { return (flags() == F_ROLLBACK); }
 
+        /* Whether the write set has been indexed by certification, i.e.
+         * other write sets may depend on it and it needs to be tracked in
+         * deps set and purged from the index. Write sets that failed
+         * certification are not indexed. TOI write sets are an exception:
+         * they always pass regular certification and have their keys
+         * inserted into the index, and failing NBO certification
+         * afterwards (which makes them dummy) does not change that. */
+        bool is_dependency() const { return (is_dummy() == false || is_toi()); }
+
         bool is_streaming() const
         {
             return !((flags() & F_BEGIN) && (flags() & F_COMMIT));

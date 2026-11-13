@@ -2483,6 +2483,13 @@ gcs_seqno_t gcs_local_sequence(gcs_conn_t* conn)
     return gu_atomic_fetch_and_add(&conn->local_act_id, 1);
 }
 
+gcs_seqno_t gcs_next_local_sequence(gcs_conn_t* conn)
+{
+    gcs_seqno_t ret;
+    gu_atomic_get(&conn->local_act_id, &ret);
+    return ret;
+}
+
 void
 gcs_get_stats (gcs_conn_t* conn, struct gcs_stats* stats)
 {

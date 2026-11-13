@@ -27,6 +27,16 @@ namespace galera
         /*! reset to initial state before gcs (re)connect */
         void reset();
 
+        /*! Leave the group and abort the process.
+         *
+         * This method is meant to be called from a context which may be
+         * holding application level locks and/or sitting inside a monitor
+         * (see ReplicatorSMM::abort()) to delegate the graceful leave to
+         * the service thread.
+         *
+         * Returns immediately, the process is terminated asynchronously. */
+        void abort_node();
+
         /* !!!
          * The following methods must be invoked only within a monitor,
          * so that monitors drain during CC ensures that no outdated
