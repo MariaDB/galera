@@ -57,6 +57,7 @@ gcs_tests_sources = Split('''
                              ../gcs.cpp
                              ../gcs_params.cpp
                              gcs_fc_test.cpp
+                             gcs_vote_test.cpp
                              ../gcs_fc.cpp
                              ../gcs_error.cpp
                           ''')
