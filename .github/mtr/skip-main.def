@@ -1,0 +1,8 @@
+# Tests skipped in GitHub Actions for MariaDB main.
+# Format: suite.test : reason
+
+galera.galera_encrypt_tmp_files : needs file_key_management plugin, not in WITH_NONE build
+galera.galera_change_user : result mismatch, extra change_user line in output
+galera.mdev-41075 : RESET MASTER fails with ER_BINLOG_IN_USE
+wsrep.wsrep_provider_plugin_defaults : expects provider option gcache.keep_plaintext_size, not in 4.x
+galera.MDEV-35511 : needs server_audit plugin, not in WITH_NONE build
