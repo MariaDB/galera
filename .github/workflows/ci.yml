@@ -1,0 +1,277 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [4.ee]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 2G
+
+jobs:
+  unit:
+    name: unit (${{ matrix.build_type }}, ${{ matrix.sanitizer }}, SSL=${{ matrix.ssl }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [ASAN, UBSAN, REGULAR]
+        ssl: ['ON', 'OFF']
+        include:
+          - { sanitizer: ASAN, build_type: Debug }
+          - { sanitizer: UBSAN, build_type: Debug }
+          - { sanitizer: REGULAR, build_type: RelWithDebInfo }
+    env:
+      UBSAN_OPTIONS: halt_on_error=1
+      CK_TIMEOUT_MULTIPLIER: 10
+      CXXFLAGS: -DGALERA_ASIO_TEST_MULTICAST=1
+    steps:
+      - name: Runner resources
+        run: |
+          echo "vCPUs: $(nproc)"
+          free -h
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ccache check libsubunit-dev libboost-program-options-dev \
+            libboost-filesystem-dev libssl-dev
+      - uses: actions/cache@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-unit-${{ matrix.build_type }}-${{ matrix.sanitizer }}-${{ matrix.ssl }}-${{ github.sha }}
+          restore-keys: ccache-unit-${{ matrix.build_type }}-${{ matrix.sanitizer }}-${{ matrix.ssl }}-
+      - name: Configure
+        run: |
+          opts=()
+          [ "${{ matrix.build_type }}" = Debug ] && opts+=(-DGALERA_GLIBCXX_DEBUG=ON)
+          [ "${{ matrix.sanitizer }}" = ASAN ] && opts+=(-DGALERA_WITH_ASAN=ON)
+          [ "${{ matrix.sanitizer }}" = UBSAN ] && opts+=(-DGALERA_WITH_UBSAN=ON)
+          cmake -S . -B build \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DGALERA_WITH_SSL=${{ matrix.ssl }} \
+            "${opts[@]}"
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --timeout 240
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: unit-logs-${{ matrix.build_type }}-${{ matrix.sanitizer }}-${{ matrix.ssl }}
+          path: build/**/*.log
+
+  provider:
+    name: provider (Debug)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Runner resources
+        run: |
+          echo "vCPUs: $(nproc)"
+          free -h
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ccache check libsubunit-dev libboost-program-options-dev \
+            libboost-filesystem-dev libssl-dev
+      - uses: actions/cache@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-provider-debug-${{ github.sha }}
+          restore-keys: ccache-provider-debug-
+      - name: Build
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build -j"$(nproc)" --target galera_smm garbd
+      - uses: actions/upload-artifact@v7
+        with:
+          name: provider
+          path: |
+            build/libgalera_smm.so
+            build/garb/garbd
+          if-no-files-found: error
+          retention-days: 1
+
+  dbsim:
+    name: dbsim (Release, ASAN)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Runner resources
+        run: |
+          echo "vCPUs: $(nproc)"
+          free -h
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ccache check libsubunit-dev libssl-dev libboost-program-options-dev \
+            libboost-filesystem-dev libboost-thread-dev
+      - uses: actions/cache@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-dbsim-${{ github.sha }}
+          restore-keys: ccache-dbsim-
+      - name: Build provider
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGALERA_WITH_ASAN=ON
+          cmake --build build -j"$(nproc)" --target galera_smm
+      - name: Build dbsim
+        run: |
+          git clone --depth 1 --recurse-submodules --shallow-submodules \
+            https://github.com/codership/wsrep-lib.git
+          cmake -S wsrep-lib -B wsrep-lib/build \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DWSREP_LIB_WITH_ASAN=ON \
+            -DWSREP_LIB_WITH_DBSIM=ON \
+            -DWSREP_LIB_WITH_UNIT_TESTS=OFF
+          cmake --build wsrep-lib/build -j"$(nproc)" --target dbsim
+      - name: Run dbsim
+        run: |
+          mkdir dbsim-run && cd dbsim-run
+          ../wsrep-lib/build/dbsim/dbsim \
+            --wsrep-provider="$GITHUB_WORKSPACE/build/libgalera_smm.so" \
+            --servers=3 --clients=30 --transactions=10000 \
+            --check-sequential-consistency=1
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: dbsim-logs
+          path: dbsim-run
+
+  mtr:
+    name: mtr (MariaDB ${{ matrix.branch }}, Debug)
+    needs: [unit, provider, dbsim]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: ['10.11', main]
+    steps:
+      - name: Runner resources
+        run: |
+          echo "vCPUs: $(nproc)"
+          free -h
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/mtr
+          persist-credentials: false
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ccache bison libncurses-dev libssl-dev zlib1g-dev libpcre2-dev libfmt-dev \
+            rsync socat lsof iproute2 libboost-program-options1.83.0
+      - uses: actions/download-artifact@v8
+        with:
+          name: provider
+          path: provider
+      - name: Checkout MariaDB server
+        id: server
+        env:
+          BRANCH: ${{ matrix.branch }}
+        run: |
+          git clone --depth 1 --branch "$BRANCH" \
+            --recurse-submodules --shallow-submodules \
+            https://github.com/MariaDB/server.git server
+          echo "sha=$(git -C server rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-mtr-debug-${{ matrix.branch }}-${{ steps.server.outputs.sha }}
+          restore-keys: |
+            ccache-mtr-debug-${{ matrix.branch }}-
+            ccache-mtr-debug-
+      - name: Build MariaDB server
+        run: |
+          cmake -S server -B build \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DMYSQL_MAINTAINER_MODE=OFF \
+            -DWITH_WSREP=ON \
+            -DWITH_NONE=ON \
+            -DPLUGIN_MROONGA=NO \
+            -DPLUGIN_COLUMNSTORE=NO \
+            -DPLUGIN_PERFSCHEMA=NO \
+            -DPLUGIN_FEEDBACK=NO \
+            -DPLUGIN_AUTH_GSSAPI=NO \
+            -DWITH_UNIT_TESTS=OFF \
+            -DWITH_MARIABACKUP=ON \
+            -DWITH_SSL=system \
+            -DWITH_ZLIB=system \
+            -DWITH_PCRE=system \
+            -DWITH_LIBFMT=system \
+            -DWITH_SBOM=OFF
+          cmake --build build -j"$(nproc)"
+      - name: Run MTR
+        id: mtr
+        working-directory: build/mysql-test
+        run: |
+          chmod +x "$GITHUB_WORKSPACE/provider/garb/garbd"
+          export WSREP_PROVIDER="$GITHUB_WORKSPACE/provider/libgalera_smm.so"
+          export PATH="$GITHUB_WORKSPACE/provider/garb:$PATH"
+          # Skip list by server version: skip-<major>.<minor>.def, else skip-main.def
+          ver=$(sed -n 's/^MYSQL_VERSION_\(MAJOR\|MINOR\)=//p' \
+            "$GITHUB_WORKSPACE/server/VERSION" | paste -sd.)
+          skip="$GITHUB_WORKSPACE/.github/mtr/skip-$ver.def"
+          [ -f "$skip" ] || skip="$GITHUB_WORKSPACE/.github/mtr/skip-main.def"
+          echo "Skip list: $skip"
+          rc=0
+          ./mtr --suite=galera,galera_3nodes,galera_sr,galera_3nodes_sr,wsrep \
+            --parallel=4 --force --retry=3 --max-test-fail=0 \
+            --testcase-timeout=15 --max-save-core=0 \
+            --skip-test-list="$skip" \
+            --xml-report="$GITHUB_WORKSPACE/mtr-report.xml" 2>&1 |
+            tee "$GITHUB_WORKSPACE/mtr.out" || rc=${PIPESTATUS[0]}
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          "$GITHUB_WORKSPACE/.github/mtr/check-result.sh" "$rc" "$GITHUB_WORKSPACE/mtr.out"
+      # Also when retries pass, or when the job is cancelled or times out
+      - uses: actions/upload-artifact@v7
+        if: failure() || cancelled() || steps.mtr.outputs.rc != '0'
+        with:
+          name: mtr-logs-${{ matrix.branch }}
+          path: |
+            mtr.out
+            mtr-report.xml
+            build/mysql-test/var/**/mysqld.*.err
+            build/mysql-test/var/log/*.log
