@@ -2,7 +2,7 @@ name: CI
 
 on:
   pull_request:
-    branches: [4.ee]
+    branches: [mariadb-4.x]
   workflow_dispatch:
 
 concurrency:
