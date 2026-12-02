@@ -34,7 +34,9 @@ void
 gu_lock_step_destroy (gu_lock_step_t* ls)
 {
     // this is not really fool-proof, but that's not for fools to use
-    while (gu_lock_step_cont(ls, 10)) {};
+    /* gu_lock_step_cont() returns -1 if the lock step is not enabled and 0
+     * if nobody was waiting: stop at both, release only real waiters. */
+    while (gu_lock_step_cont(ls, 10) > 0) {};
     gu_cond_destroy  (&ls->cond);
     gu_mutex_destroy (&ls->mtx);
     assert (0 == ls->wait);

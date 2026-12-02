@@ -10,6 +10,7 @@
 
 #include "galera_info.hpp"
 
+#include <gu_dbug.h>
 #include <gu_debug_sync.hpp>
 #include <gu_abort.h>
 
@@ -415,6 +416,9 @@ wsrep_status_t galera::ReplicatorSMM::async_recv(void* recv_ctx)
             usleep(10000);
         }
 
+        GU_DBUG_EXECUTE("async_recv_force_inconsistency",
+                        rc = GcsActionSource::INCONSISTENCY_CODE;);
+
         if (gu_unlikely(rc <= 0))
         {
             if (GcsActionSource::INCONSISTENCY_CODE == rc)
@@ -445,10 +449,11 @@ wsrep_status_t galera::ReplicatorSMM::async_recv(void* recv_ctx)
     /* exiting loop already did proper checks */
     if (!exit_loop && receivers_.sub_and_fetch(1) == 0)
     {
+        GU_DBUG_SYNC_WAIT("async_recv_exit_before_closing_check");
         gu::Lock lock(closing_mutex_);
-        if (state_() > S_CLOSED && !closing_)
+        if (state_() > S_CLOSED)
         {
-            assert(WSREP_CONN_FAIL == retval);
+            assert(WSREP_CONN_FAIL == retval || WSREP_FATAL == retval);
             /* Last recv thread exiting due to error but replicator is not
              * closed. We need to at least gracefully leave the cluster.*/
 
@@ -459,9 +464,12 @@ wsrep_status_t galera::ReplicatorSMM::async_recv(void* recv_ctx)
                 assert (0);
             }
 
+            // Idempotent: close() may have called it already.
             start_closing();
 
-            // Generate zero view before exit to notify application
+            // Generate zero view before exit to notify application. It is
+            // sent also if close() called start_closing() first, because no
+            // receiver is left to deliver the view on self-leave.
             gcs_act_cchange const cc;
             wsrep_uuid_t tmp(uuid_);
             wsrep_view_info_t* const err_view
@@ -470,6 +478,10 @@ wsrep_status_t galera::ReplicatorSMM::async_recv(void* recv_ctx)
             view_cb_(app_ctx_, recv_ctx, err_view, 0, 0);
             free(err_view);
 
+            // No receiver is left to process the GCS self-leave, which
+            // normally drives shift_to_CLOSED() via process_conf_change().
+            // Without this call a concurrent close() blocks in
+            // wait_for_CLOSED().
             shift_to_CLOSED();
         }
     }
@@ -672,6 +684,22 @@ wsrep_status_t galera::ReplicatorSMM::replicate(TrxHandleMaster& trx,
         }
 
         return (st_.corrupt() ? WSREP_NODE_FAIL : WSREP_CONN_FAIL);
+    }
+
+    /* MGL-301 Don't let local transaction replicate if the node is
+     * so far behind that it may land outside of the local monitor
+     * process size and thus become unaddressable by a BF thread if
+     * need be (it holds locks on rows needed by an earlier ordered
+     * writeset).
+     * Here we use conservative safe estimate of half the process size. */
+    if (gcs_.next_local_sequence() - local_monitor_.last_left() >=
+        local_monitor_.size() / 2)
+    {
+        log_debug // only debug level to avoid flooding the logs
+            << "Attempt to replicate a writeset that will exceed certification "
+               "range due to high replication lag of this node. Wait for the "
+               "node to catch up with the cluster before making transactions.";
+        goto must_abort;
     }
 
     WriteSetNG::GatherVector actv;
@@ -917,7 +945,8 @@ galera::ReplicatorSMM::abort_trx(TrxHandleMaster& trx, wsrep_seqno_t bf_seqno,
         if (co_mode_ != CommitOrder::BYPASS)
         {
             CommitOrder co(*ts, co_mode_);
-            bool const interrupted(commit_monitor_.interrupt(co));
+            bool const interrupted(commit_monitor_.interrupt(co) ==
+                                   Monitor<CommitOrder>::I_CANCELED);
             if (interrupted || !(ts->flags() & TrxHandle::F_COMMIT))
             {
                 TX_SET_STATE(trx, TrxHandle::S_MUST_ABORT);
@@ -2203,6 +2232,7 @@ void galera::ReplicatorSMM::process_commit_cut(wsrep_seqno_t const seq,
         assert(seq <= last_committed());
 
         cert_.purge_trxs_upto(seq, true);
+        local_monitor_.purge_stale();
     }
 
     local_monitor_.leave(lo);
@@ -3565,7 +3595,31 @@ void
 galera::ReplicatorSMM::abort()
 {
     log_info << "ReplicatorSMM::abort()";
-    gcs_.close();
+
+    /* Leave the group from the service thread rather than from here:
+     * the caller may be holding application level locks and/or be inside
+     * a monitor, and gcs_.close() waits for application threads to
+     * release the send monitor and to drain the receive queue (see
+     * Ticket #113), which may never happen in such a context. */
+    service_thd_.abort_node();
+
+    /* ... but the service thread may be stuck as well, so make sure the
+     * process goes down regardless. Reuse the group communication
+     * inactive timeout: by the time it expires the rest of the group
+     * will have declared this node inactive anyway. */
+    static const std::string evs_inactive_timeout("evs.inactive_timeout");
+    static const std::string evs_inactive_timeout_def("PT15S");
+    /* keeping the key in sync with gcomm::Conf::EvsInactiveTimeout */
+    gu::datetime::Period const timeout
+        (config_.get(evs_inactive_timeout, evs_inactive_timeout_def));
+
+    long long const nsecs(timeout.get_nsecs());
+    struct timespec ts = { static_cast<time_t>(nsecs / gu::datetime::Sec),
+                           static_cast<long>(nsecs % gu::datetime::Sec) };
+    nanosleep(&ts, NULL);
+
+    log_fatal << "Failed to leave the group gracefully in "
+              << timeout << ", aborting.";
     gu_abort();
 }
 

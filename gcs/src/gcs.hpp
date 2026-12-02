@@ -369,6 +369,18 @@ extern long gcs_join (gcs_conn_t *conn, const gu::GTID& gtid, int code);
  */
 extern gcs_seqno_t gcs_local_sequence(gcs_conn_t* conn);
 
+/*! @brief Local seqno which will be assigned to the next delivered action.
+ *
+ * Unlike gcs_local_sequence() does not consume a seqno, merely reports the
+ * current position of the local seqno counter.
+ * The difference between this and the application position is the amount of
+ * delivered but not yet processed actions.
+ *
+ * @param conn connection to group
+ * @return local seqno to be assigned next
+ */
+extern gcs_seqno_t gcs_next_local_sequence(gcs_conn_t* conn);
+
 
 ///////////////////////////////////////////////////////////////////////////////
 

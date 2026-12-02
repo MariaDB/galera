@@ -18,6 +18,7 @@ extern Suite* write_set_ng_suite();
 extern Suite* certification_suite();
 //extern Suite* write_set_suite();
 extern Suite* trx_handle_suite();
+extern Suite* monitor_suite();
 extern Suite* service_thd_suite();
 extern Suite* ist_suite();
 extern Suite* saved_state_suite();
@@ -31,6 +32,7 @@ static suite_creator_t suites[] =
     write_set_ng_suite,
     certification_suite,
     trx_handle_suite,
+    monitor_suite,
     service_thd_suite,
     ist_suite,
     saved_state_suite,

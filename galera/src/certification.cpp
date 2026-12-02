@@ -1233,7 +1233,8 @@ galera::Certification::append_trx(const TrxHandleSlavePtr& trx)
 
         // trx with local seqno WSREP_SEQNO_UNDEFINED originates from
         // IST so deps set tracking should not be done
-        if (trx->local_seqno() != WSREP_SEQNO_UNDEFINED)
+        if (trx->local_seqno() != WSREP_SEQNO_UNDEFINED &&
+            trx->is_dependency())
         {
             assert(trx->last_seen_seqno() != WSREP_SEQNO_UNDEFINED);
             deps_set_.insert(trx->last_seen_seqno());
@@ -1284,9 +1285,14 @@ wsrep_seqno_t galera::Certification::set_trx_committed(TrxHandleSlave& trx)
         // certified trx with local seqno WSREP_SEQNO_UNDEFINED originates from
         // IST so deps set tracking should not be done
         // Local explicit rollback events bypassed certificaiton
+        //
+        // Mirrors the insertion guard in append_trx(): a trx that failed
+        // certification has no deps_set_ entry to erase, unless it is a
+        // TOI write set (see the comment there).
         if (trx.certified()   == true &&
             trx.local_seqno() != WSREP_SEQNO_UNDEFINED &&
-            !trx.cert_bypass())
+            !trx.cert_bypass() &&
+            trx.is_dependency())
         {
             assert(trx.last_seen_seqno() != WSREP_SEQNO_UNDEFINED);
             DepsSet::iterator i(deps_set_.find(trx.last_seen_seqno()));

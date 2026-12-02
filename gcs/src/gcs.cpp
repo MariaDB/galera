@@ -24,6 +24,8 @@
 #include <gu_digest.hpp>
 #include <gu_thread_keys.hpp>
 #include <gu_lock.hpp>
+#include <gu_dbug.h>
+#include <gu_debug_sync.hpp>
 
 #include <stdlib.h>
 #include <stdbool.h>
@@ -228,6 +230,10 @@ struct gcs_conn
     gu::GTID   vote_gtid_;
     int64_t    vote_res_;
     bool       vote_wait_;
+    /* A result or an error has been stored and signalled for the waiting
+     * voter. vote_wait_ stays true until the voter wakes up and takes
+     * vote_lock_, so this tells a waker that the voter has an answer. */
+    bool       vote_done_;
     int        vote_err_;
 
     int inner_close_count; // how many times _close has been called.
@@ -309,6 +315,7 @@ gcs_conn::gcs_conn(gu::Config& conf,
     vote_gtid_(),
     vote_res_(),
     vote_wait_(),
+    vote_done_(),
     vote_err_(),
     inner_close_count(),
     outer_close_count(),
@@ -1003,6 +1010,72 @@ s_join (gcs_conn_t* conn)
     return err;
 }
 
+/* Stores that the waiting voter has an answer and wakes it up.
+ * Must be called with vote_lock_ held. */
+static void
+gcs_signal_voter (gcs_conn_t* conn)
+{
+    conn->vote_done_ = true;
+    gu_cond_signal(&conn->vote_cond_);
+}
+
+#ifdef GU_DBUG_ON
+/* Testing only: tells that a dbug point has run, so a test can check it. */
+static void
+gcs_dbug_hit (const char* point)
+{
+    log_info << "dbug point " << point << " ran";
+}
+#endif /* GU_DBUG_ON */
+
+/* Fails a waiting voter that has no answer yet with -EBADFD. Must be called
+ * with vote_lock_ held. An answer that was already stored is left alone. */
+static void
+gcs_wake_voter_locked (gcs_conn_t* conn)
+{
+    if (conn->vote_wait_ && !conn->vote_done_)
+    {
+        conn->vote_err_ = -EBADFD;
+        gcs_signal_voter(conn);
+    }
+}
+
+/* Ends a vote that waits for the result of a configuration change. Must be
+ * called with vote_lock_ held. memb_num is the number of members before the
+ * change. */
+static void
+gcs_conf_vote_locked (gcs_conn_t* conn, const gu::UUID& uuid,
+                      gcs_seqno_t vote_seqno, int64_t vote_res, int memb_num)
+{
+    /* A voter that already has an answer keeps it. */
+    if (conn->vote_wait_ && !conn->vote_done_)
+    {
+        assert(0 == conn->vote_err_);
+
+        if (conn->vote_gtid_.uuid() == uuid)
+        {
+            if (vote_seqno >= conn->vote_gtid_.seqno())
+            {
+                /* vote end by membership change */
+                conn->vote_res_ = vote_res;
+                gcs_signal_voter(conn);
+            }
+            /* else vote for this seqno has not been finalized */
+        }
+        else
+        {
+            /* vote end by group change */
+            conn->vote_err_ = -EREMCHG; gcs_signal_voter(conn);
+        }
+
+        if (0 == memb_num)
+        {
+            /* vote end by connection close */
+            conn->vote_err_ = -EBADFD; gcs_signal_voter(conn);
+        }
+    }
+}
+
 /*! Handles configuration action */
 // TODO: this function does not provide any way for recv_thread to gracefully
 //       exit in case of self-leave message.
@@ -1018,32 +1091,8 @@ gcs_handle_act_conf (gcs_conn_t* conn, gcs_act_rcvd& rcvd)
     assert(conf.vote_res <= 0);
 
     gu_mutex_lock(&conn->vote_lock_);
-    if (conn->vote_wait_)
-    {
-        assert(0 == conn->vote_err_);
-
-        if (conn->vote_gtid_.uuid() == conf.uuid)
-        {
-            if (conf.vote_seqno >= conn->vote_gtid_.seqno())
-            {
-                /* vote end by membership change */
-                conn->vote_res_ = conf.vote_res;
-                gu_cond_signal(&conn->vote_cond_);
-            }
-            /* else vote for this seqno has not been finalized */
-        }
-        else
-        {
-            /* vote end by group change */
-            conn->vote_err_ = -EREMCHG; gu_cond_signal(&conn->vote_cond_);
-        }
-
-        if (0 == conn->memb_num)
-        {
-            /* vote end by connection close */
-            conn->vote_err_ = -EBADFD; gu_cond_signal(&conn->vote_cond_);
-        }
-    }
+    gcs_conf_vote_locked(conn, conf.uuid, conf.vote_seqno, conf.vote_res,
+                         conn->memb_num);
 
     conn->group_uuid = conf.uuid;
     conn->my_idx = rcvd.id;
@@ -1198,6 +1247,41 @@ gcs_handle_act_state_req (gcs_conn_t*          conn,
     }
 }
 
+/* Frees the buffer of an action that nobody consumed. Ordered actions and
+ * state requests are in gcache, the rest come from malloc (the same rule as
+ * in the application that consumes the actions). */
+static void
+gcs_free_act_buf (gcs_conn_t* conn, const struct gcs_act& act)
+{
+    if (NULL == act.buf) return;
+
+    switch (act.type)
+    {
+    case GCS_ACT_WRITESET:
+    case GCS_ACT_CCHANGE:
+    case GCS_ACT_STATE_REQ:
+        gcs_gcache_free (conn->gcache, act.buf);
+        break;
+    default:
+        ::free (const_cast<void*>(act.buf));
+        break;
+    }
+}
+
+static void
+gcs_release_recv_act (void* item, void* ctx)
+{
+    gcs_free_act_buf (static_cast<gcs_conn_t*>(ctx),
+                      static_cast<gcs_recv_act*>(item)->rcvd.act);
+}
+
+/* Drops all queued actions and frees their buffers. */
+static void
+gcs_clear_recv_q (gcs_conn_t* conn)
+{
+    gu_fifo_clear (conn->recv_q, gcs_release_recv_act, conn);
+}
+
 /*! Allocates buffer with malloc to pass to the upper layer. */
 static long
 gcs_handle_state_change (gcs_conn_t*           conn,
@@ -1223,6 +1307,50 @@ gcs_handle_state_change (gcs_conn_t*           conn,
     }
 }
 
+/* Handles a voting result for the waiting voter, if any, and returns what to
+ * do with the action: 0 if the voter consumed it, 1 to pass it to the slave
+ * queue. Must be called with vote_lock_ held. A voter that already has an
+ * answer keeps it, and the vote is then treated as if nobody waited. */
+static int
+_vote_result_locked (gcs_conn_t* conn, int64_t seqno, int64_t res)
+{
+    int ret(1); /* by default pass action to slave queue as usual */
+
+    if (conn->vote_wait_ && !conn->vote_done_)
+    {
+        log_debug << "Error voting thread is waiting for: "
+                  << conn->vote_gtid_.seqno() << ',' << conn->vote_res_;
+        assert(conn->group_uuid == conn->vote_gtid_.uuid());
+
+        if (conn->vote_res_ != 0 || seqno >= conn->vote_gtid_.seqno())
+        {
+            /* any non-zero vote on past seqno or end vote on future seqno
+             * must wake up voting thread:
+             * - negative vote on past seqno means this node is inconsistent
+             *   since it did not detect any problems with it.
+             * - any vote on a future seqno effectively means 0 vote on the
+             *   current vote_seqno. It also means that the current voter votes
+             *   otherwise (and too late), so is inconsistent.
+             * In any case vote_res mismatch will show that. */
+            if (seqno > conn->vote_gtid_.seqno())
+            {
+                conn->vote_res_ = 0; ret = 1; /* still pass to slave q */
+            }
+            else
+            {
+                conn->vote_res_ = res; ret = 0; /* consumed by voter */
+            }
+            gcs_signal_voter(conn);
+        }
+    }
+    else
+    {
+        log_debug << "No error voting thread, returning " << ret;
+    }
+
+    return ret;
+}
+
 static int
 _handle_vote (gcs_conn_t& conn, const struct gcs_act& act)
 {
@@ -1244,39 +1372,23 @@ _handle_vote (gcs_conn_t& conn, const struct gcs_act& act)
 
     log_debug << "Got vote action: " << seqno << ',' << res;
     assert(conn.vote_gtid_.seqno() != GCS_SEQNO_ILL);
-    int ret(1); /* by default pass action to slave queue as usual */
+    int const ret(_vote_result_locked(&conn, seqno, res));
 
-    if (conn.vote_wait_)
-    {
-        log_debug << "Error voting thread is waiting for: "
-                  << conn.vote_gtid_.seqno() << ',' << conn.vote_res_;
-        assert(conn.group_uuid == conn.vote_gtid_.uuid());
-
-        if (conn.vote_res_ != 0 || seqno >= conn.vote_gtid_.seqno())
-        {
-            /* any non-zero vote on past seqno or end vote on future seqno
-             * must wake up voting thread:
-             * - negative vote on past seqno means this node is inconsistent
-             *   since it did not detect any problems with it.
-             * - any vote on a future seqno effectively means 0 vote on the
-             *   current vote_seqno. It also means that the current voter votes
-             *   otherwise (and too late), so is inconsistent.
-             * In any case vote_res mismatch will show that. */
-            if (seqno > conn.vote_gtid_.seqno())
-            {
-                conn.vote_res_ = 0; ret = 1; /* still pass to slave q */
-            }
-            else
-            {
-                conn.vote_res_ = res; ret = 0; /* consumed by voter */
-            }
-            gu_cond_signal(&conn.vote_cond_);
-        }
-    }
-    else
-    {
-        log_debug << "No error voting thread, returning " << ret;
-    }
+    /* Testing only. Each point runs, with vote_lock_ held, an event that can
+     * follow the result before the voter wakes up and takes the lock. The
+     * lock makes that order certain. */
+    GU_DBUG_EXECUTE("gcs_wake_voter_after_vote",
+                    gcs_dbug_hit("gcs_wake_voter_after_vote");
+                    gcs_wake_voter_locked(&conn););
+    /* a configuration change that moves the node to another group */
+    GU_DBUG_EXECUTE("gcs_group_change_after_vote",
+                    gcs_dbug_hit("gcs_group_change_after_vote");
+                    gcs_conf_vote_locked(&conn, gu::UUID(), GCS_SEQNO_ILL, 0,
+                                         1););
+    GU_DBUG_EXECUTE("gcs_second_vote_after_vote",
+                    gcs_dbug_hit("gcs_second_vote_after_vote");
+                    (void)_vote_result_locked(&conn,
+                                              conn.vote_gtid_.seqno() + 1, 0););
 
     gu_mutex_unlock(&conn.vote_lock_);
 
@@ -1475,6 +1587,30 @@ _close(gcs_conn_t* conn, bool join_recv_thread)
     return ret;
 }
 
+/* Returns true if a thread is waiting in gcs_vote() for the voting result.
+ * Takes vote_lock_, which gcs_vote() holds from before it sends its vote until
+ * it waits, so the answer is stable for the message that was just received. */
+static bool
+gcs_voter_waiting (gcs_conn_t* conn)
+{
+    gu_mutex_lock(&conn->vote_lock_);
+    bool const ret(conn->vote_wait_);
+    gu_mutex_unlock(&conn->vote_lock_);
+    return ret;
+}
+
+/* Wakes up a thread waiting in gcs_vote(), if any. Called when recv thread
+ * exits: no voting result or self-leave will be handled after that, so the
+ * voter would wait forever. */
+static void
+gcs_wake_voter (gcs_conn_t* conn)
+{
+    gu_mutex_lock(&conn->vote_lock_);
+    /* Shared with the dbug points, keeps an already stored answer. */
+    gcs_wake_voter_locked(conn);
+    gu_mutex_unlock(&conn->vote_lock_);
+}
+
 /*
  * gcs_recv_thread() receives whatever actions arrive from group,
  * and performs necessary actions based on action type.
@@ -1505,6 +1641,33 @@ static void *gcs_recv_thread (void *arg)
 
         ret = gcs_core_recv (conn->core, &rcvd, conn->timeout);
 
+        bool exit_on_vote_wait(false);
+        bool exit_on_message(false);
+        GU_DBUG_EXECUTE("gcs_recv_exit_on_vote_wait", exit_on_vote_wait = true;);
+        GU_DBUG_EXECUTE("gcs_recv_exit_on_message", exit_on_message = true;);
+        if (gu_unlikely(exit_on_vote_wait || exit_on_message) && ret > 0 &&
+            (exit_on_message || gcs_voter_waiting(conn)))
+        {
+            /* Testing only: exit the way a core error does, before the
+             * received message is handled. The message is dropped. The first
+             * point exits only while a voter waits, the second on any
+             * message. */
+            gcs_free_act_buf(conn, rcvd.act);
+            rcvd = gcs_act_rcvd(gcs_act(NULL, 0, GCS_ACT_ERROR), NULL,
+                                GCS_SEQNO_ILL, -1);
+            ret = -ECONNABORTED;
+
+            /* A real exit through the self-leave has consumed it, which
+             * moves the core to CLOSED. Do the same, or gcs_destroy() finds
+             * the core open. Whatever is received on the way is dropped. */
+            (void)gcs_core_close(conn->core);
+            struct gcs_act_rcvd junk;
+            while (gcs_core_recv(conn->core, &junk, 100000000LL) > 0)
+            {
+                gcs_free_act_buf(conn, junk.act);
+            }
+        }
+
         if (gu_unlikely(ret <= 0)) {
 
             gu_debug("gcs_core_recv returned %zd: %s", ret,
@@ -1522,7 +1685,7 @@ static void *gcs_recv_thread (void *arg)
                 /* In the case of inconsistency our concern is to report it to
                  * replicator ASAP. Current contents of the slave queue are
                  * meaningless. */
-                gu_fifo_clear(conn->recv_q);
+                gcs_clear_recv_q(conn);
             }
 
             struct gcs_recv_act* err_act =
@@ -1693,6 +1856,11 @@ static void *gcs_recv_thread (void *arg)
         (void)_close(conn, false);
         gcs_shift_state (conn, GCS_CONN_CLOSED);
     }
+
+    /* The thread does not handle any more votes or configuration changes.
+     * Wake up the voter that may be waiting for them. */
+    gcs_wake_voter (conn);
+
     gu_info ("RECV thread exiting %zd: %s", ret, strerror(-ret));
     return NULL;
 }
@@ -1719,6 +1887,12 @@ long gcs_open (gcs_conn_t* conn, const char* channel, const char* url,
         if (!(ret = gcs_core_open (conn->core, channel, url, bootstrap))) {
 
             _reset_pkt_size(conn);
+
+            /* The previous connection is closed and its receive thread is
+             * gone. Drop what it left in the queue (e.g. the self-leave if
+             * the last receiver exited on error), so it does not reach this
+             * connection. */
+            gcs_clear_recv_q (conn);
 
             if (!(ret = gu_thread_create (
                       gu::get_thread_key(gu::GU_THREAD_KEY_GCS_RECV),
@@ -1821,6 +1995,10 @@ gcs_conn::~gcs_conn()
         // We should still cleanup resources
     }
 
+    /* The connection is closed and no receiver is left. Drop whatever
+     * is still queued (e.g. the self-leave if the last receiver exited on
+     * error), else gu_fifo_destroy() waits for it to be fetched forever. */
+    gcs_clear_recv_q (conn);
     gu_fifo_destroy (conn->recv_q);
 
     gu_cond_destroy (&tmp_cond);
@@ -2365,6 +2543,9 @@ gcs_vote (gcs_conn_t* const conn, const gu::GTID& gtid, uint64_t const code,
         return 1; /* Error applying IST event */
     }
 
+    /* Testing only: holds the voter before it takes vote_lock_. */
+    GU_DBUG_SYNC_WAIT("gcs_vote_before_lock");
+
     int const err(gu_mutex_lock(&conn->vote_lock_));
     if (gu_unlikely(0 != err))
     {
@@ -2379,6 +2560,16 @@ gcs_vote (gcs_conn_t* const conn, const gu::GTID& gtid, uint64_t const code,
         gu_mutex_lock(&conn->vote_lock_);
     }
 
+    /* The receive thread shifts the connection to CLOSED before it takes
+     * vote_lock_ in gcs_wake_voter(). A voter that gets the lock after that
+     * would send its vote and wait with nobody left to answer. */
+    if (gu_unlikely(conn->state >= GCS_CONN_CLOSED))
+    {
+        gu_mutex_unlock(&conn->vote_lock_);
+        log_info << "Can't vote on " << gtid << ": the connection closed.";
+        return -EBADFD;
+    }
+
     if (gtid.uuid()  == conn->vote_gtid_.uuid() &&  /* seqno was voted already */
         gtid.seqno() <= conn->vote_gtid_.seqno())   /* - ensure monotonicity   */
     {
@@ -2391,6 +2582,7 @@ gcs_vote (gcs_conn_t* const conn, const gu::GTID& gtid, uint64_t const code,
     gu::GTID const old_gtid(conn->vote_gtid_);
     conn->vote_gtid_ = gtid;
     conn->vote_err_  = 0;
+    conn->vote_done_ = false; /* no answer yet for this vote */
 
     /* We can reach this point for two reasons:
      * 1. either we want to report an error
@@ -2429,7 +2621,10 @@ gcs_vote (gcs_conn_t* const conn, const gu::GTID& gtid, uint64_t const code,
 
     /* wait for voting results */
     conn->vote_wait_ = true;
-    gu_cond_wait(&conn->vote_cond_, &conn->vote_lock_);
+    while (!conn->vote_done_) /* guard against spurious wake-ups */
+    {
+        gu_cond_wait(&conn->vote_cond_, &conn->vote_lock_);
+    }
     ret = conn->vote_err_; assert(ret <= 0);
     if (0 == ret)
     {
@@ -2481,6 +2676,13 @@ gcs_join (gcs_conn_t* conn, const gu::GTID& gtid, int const code)
 gcs_seqno_t gcs_local_sequence(gcs_conn_t* conn)
 {
     return gu_atomic_fetch_and_add(&conn->local_act_id, 1);
+}
+
+gcs_seqno_t gcs_next_local_sequence(gcs_conn_t* conn)
+{
+    gcs_seqno_t ret;
+    gu_atomic_get(&conn->local_act_id, &ret);
+    return ret;
 }
 
 void

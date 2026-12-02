@@ -476,11 +476,17 @@ void gu_fifo_stats_flush(gu_fifo_t* q)
     fifo_unlock (q);
 }
 
-void gu_fifo_clear(gu_fifo_t* q)
+void gu_fifo_clear(gu_fifo_t* q,
+                   void (*release)(void* item, void* ctx),
+                   void* ctx)
 {
     fifo_lock (q);
 
-    while (q->used > 0) fifo_advance_head(q);
+    while (q->used > 0)
+    {
+        if (release) release(FIFO_PTR(q, q->head), ctx);
+        fifo_advance_head(q);
+    }
 
     fifo_unlock (q);
 }

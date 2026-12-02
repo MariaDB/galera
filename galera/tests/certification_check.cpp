@@ -684,12 +684,18 @@ struct CertFixture
     struct InitConf
     {
         galera::ReplicatorSMM::InitConfig init;
-        InitConf(gu::Config& conf) : init(conf, NULL, NULL)
+        InitConf(gu::Config& conf, int max_length, int length_check)
+            : init(conf, NULL, NULL)
         {
             conf.set("gcache.name", "cert_fixture.cache");
             conf.set("gcache.size", "1M");
+            /* Negative value leaves the certification default in place. */
+            if (max_length >= 0)
+                conf.set("cert.max_length", std::to_string(max_length));
+            if (length_check >= 0)
+                conf.set("cert.length_check", std::to_string(length_check));
         }
-    } init_conf{conf};
+    } init_conf;
 
     galera::TrxHandleMaster::Pool mp{ sizeof(galera::TrxHandleMaster)
                                           + sizeof(galera::WriteSetOut),
@@ -702,7 +708,13 @@ struct CertFixture
     gcache::GCache gcache{&gcache_pcb, conf, "."};
     galera::Certification cert{conf, gcache, 0};
     int version = galera::WriteSetNG::MAX_VERSION;
-    CertFixture() {
+    /* If false, append() leaves the ts uncommitted and the test must commit
+     * it with cert.set_trx_committed() before the fixture is destroyed. */
+    bool auto_commit{true};
+
+    CertFixture(int max_length = -1, int length_check = -1)
+        : init_conf(conf, max_length, length_check)
+    {
         cert.assign_initial_position(gu::GTID(), version);
     }
 
@@ -758,7 +770,7 @@ struct CertFixture
         /* Mark committed here to avoid doing it in every test case. If the
          * ts is not marked as committed, the certification destructor will
          * assert during cleanup. */
-        ts->mark_committed();
+        if (auto_commit) ts->mark_committed();
         return { result, ts };
     }
 
@@ -1535,6 +1547,60 @@ START_TEST(cert_certify_no_match)
 }
 END_TEST
 
+/* A write set which fails certification because its certification interval
+ * exceeds cert.max_length is not indexed, so it must not hold back the
+ * safe-to-discard seqno either. Otherwise, while the failed write set is
+ * still waiting to be committed, its stale last_seen_seqno ends up in the
+ * deps set below the beginning of the trx map and the next index trimming
+ * attempts to purge below purge bound. */
+START_TEST(cert_certify_interval_exceeds_max_length_purge)
+{
+    int const max_length(4);
+    /* Zero length check mask: check for trimming on every append. */
+    CertFixture f(max_length, 0);
+    f.auto_commit = false;
+
+    auto append_serial = [&f](wsrep_seqno_t last_seen)
+    {
+        std::string const key("k" + std::to_string(f.cur_seqno + 1));
+        auto res(f.append_trx(f.node1, f.conn1, last_seen,
+                              { "b", key.c_str() }, WSREP_KEY_EXCLUSIVE));
+        ck_assert_int_eq(res.result, CertResult::TEST_OK);
+        f.cert.set_trx_committed(*res.ts);
+        return res;
+    };
+
+    /* Serial, immediately committed write sets: trimming at seqnos 6 and 8
+     * leaves trx map beginning at 5 with deps set empty. */
+    for (int i(0); i < 8; ++i) append_serial(f.cur_seqno);
+    ck_assert_int_eq(f.cur_seqno, 8);
+    ck_assert_int_eq(f.cert.get_safe_to_discard_seqno(), 7);
+
+    /* Write set with last seen seqno well below trx map beginning and
+     * certification interval 9 - 2 = 7 > max_length. It fails certification
+     * and is left uncommitted, like if it was still in the apply queue. */
+    std::string const key("k9");
+    auto failed(f.append_trx(f.node2, f.conn2, 2, { "b", key.c_str() },
+                             WSREP_KEY_EXCLUSIVE));
+    ck_assert_int_eq(f.cur_seqno, 9);
+    ck_assert_int_eq(failed.result, CertResult::TEST_FAILED);
+    ck_assert(failed.ts->is_dummy());
+    /* Failed write set must not affect safe-to-discard seqno. */
+    ck_assert_int_eq(f.cert.get_safe_to_discard_seqno(), 7);
+
+    /* This append triggers index trimming with trx map size above
+     * max_length. With the failed write set tracked in deps set the purge
+     * seqno would be capped at 1 and fall below purge bound (assert in
+     * purge_trxs_upto_()). */
+    append_serial(f.cur_seqno);
+    ck_assert_int_eq(f.cert.get_safe_to_discard_seqno(), 9);
+
+    /* Committing the failed write set must be a no-op for deps set. */
+    f.cert.set_trx_committed(*failed.ts);
+    ck_assert_int_eq(f.cert.get_safe_to_discard_seqno(), 9);
+}
+END_TEST
+
 
 Suite* certification_suite()
 {
@@ -1624,6 +1690,7 @@ Suite* certification_suite()
     tcase_add_test(t, cert_certify_shared_shared_pa_unsafe);
     tcase_add_test(t, cert_certify_no_match_pa_unsafe);
     tcase_add_test(t, cert_certify_no_match);
+    tcase_add_test(t, cert_certify_interval_exceeds_max_length_purge);
 
     suite_add_tcase(s, t);
 

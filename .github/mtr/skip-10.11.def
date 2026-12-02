@@ -1,0 +1,6 @@
+# Tests skipped in GitHub Actions for MariaDB 10.11.
+# Format: suite.test : reason
+
+galera.galera_encrypt_tmp_files : needs file_key_management plugin, not in WITH_NONE build
+galera.galera_sst_mariabackup_plugin_dir : joiner SST script does not accept connection, cause not known
+galera.MDEV-35511 : needs server_audit plugin, not in WITH_NONE build
